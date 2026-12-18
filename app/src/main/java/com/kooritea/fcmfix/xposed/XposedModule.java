@@ -116,18 +116,7 @@ public abstract class XposedModule {
 
     protected static void printLog(String text, Boolean isDiagnosticsLog) {
         Log.d(TAG, text);
-        if (isDiagnosticsLog) {
-            Intent log = new Intent("com.kooritea.fcmfix.log");
-            log.putExtra("text", "[" + getSelfPackageName() + "]" + text);
-
-            try {
-                context.sendBroadcast(log);
-            } catch (Throwable e) {
-                XposedBridge.log("[fcmfix] [" + getSelfPackageName() + "]" + text);
-            }
-        } else {
-            XposedBridge.log("[fcmfix] [" + getSelfPackageName() + "]" + text);
-        }
+        XposedBridge.log("[fcmfix] [" + getSelfPackageName() + "]" + text);
     }
 
     protected void checkUserDeviceUnlockAndUpdateConfig() {

@@ -166,4 +166,47 @@ public class RefreezeScheduleCoreTest {
         assertEquals("0:com.example.chat:HIDDEN", skipped.get(0));
         assertFalse(core.hasPending(key));
     }
+
+    @Test
+    public void clear_cancelsPendingTaskAndPreventsRefreeze() {
+        List<FakeTask> scheduledTasks = new ArrayList<>();
+        List<String> refrozen = new ArrayList<>();
+
+        RefreezeScheduleCore<String> core = new RefreezeScheduleCore<>(
+                (key, task, delay, unit) -> {
+                    FakeTask fake = new FakeTask(key, task, unit.toSeconds(delay));
+                    scheduledTasks.add(fake);
+                    return new FakeFuture(fake);
+                },
+                new RefreezeScheduleCore.RefreezeHandler<String>() {
+                    @Override
+                    public boolean isInForeground(String key) {
+                        return false;
+                    }
+
+                    @Override
+                    public void onRefreeze(String key, String snapshot) {
+                        refrozen.add(key + "=" + snapshot);
+                    }
+
+                    @Override
+                    public void onSkipForeground(String key, String snapshot) {
+                    }
+                }
+        );
+
+        String key = "0:ch.protonmail.android";
+        assertFalse(core.clear(key));
+
+        core.scheduleOrExtend(key, "DISABLED_USER", 20);
+        assertTrue(core.hasPending(key));
+        assertTrue(core.clear(key));
+        assertFalse(core.hasPending(key));
+        assertTrue(scheduledTasks.get(0).cancelled);
+
+        // Even if the cancelled timer fires later, cleared entry must not refreeze.
+        scheduledTasks.get(0).runnable.run();
+        assertTrue(refrozen.isEmpty());
+        assertFalse(core.clear(key));
+    }
 }

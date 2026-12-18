@@ -156,6 +156,44 @@ public final class SystemFreezeController {
         return SCHEDULE_CORE.extendIfPending(keyOf(packageName, userId), delaySeconds);
     }
 
+    /**
+     * Cancels any pending delayed re-freeze for the given package and user.
+     */
+    public static boolean cancelPendingRefreeze(String packageName, int userId) {
+        return SCHEDULE_CORE.clear(keyOf(packageName, userId));
+    }
+
+    /**
+     * Atomically cancels any pending delayed re-freeze and, if the package is currently frozen,
+     * silently unfreezes it without scheduling a subsequent delayed re-freeze.
+     */
+    public static FreezeSnapshot unfreezeWithoutRefreeze(
+            Context context,
+            ClassLoader classLoader,
+            String packageName,
+            int userId,
+            LogSink logger,
+            boolean[] hadPendingOut
+    ) {
+        if (context == null || packageName == null || packageName.isEmpty()) {
+            return null;
+        }
+        int normalizedUserId = normalizeUserId(userId);
+        String key = keyOf(packageName, normalizedUserId);
+        synchronized (getPackageLock(key)) {
+            boolean hadPending = SCHEDULE_CORE.clear(key);
+            if (hadPendingOut != null && hadPendingOut.length > 0) {
+                hadPendingOut[0] = hadPending;
+            }
+            FreezeSnapshot snapshot = captureFreezeSnapshot(context, packageName, normalizedUserId);
+            if (!snapshot.isFrozen()) {
+                return snapshot;
+            }
+            log(logger, "[notification-click] Unfreezing " + packageName + " (" + snapshot.state.formatStateLabel() + ")");
+            return unfreeze(context, classLoader, snapshot, logger);
+        }
+    }
+
     public static void scheduleDelayedRefreeze(
             Context context,
             ClassLoader classLoader,

@@ -92,11 +92,15 @@ public final class RefreezeScheduleCore<S> {
         );
     }
 
-    public void clear(String key) {
+    /**
+     * Cancels any pending delayed re-freeze for key and returns true if an entry existed.
+     */
+    public boolean clear(String key) {
         PendingEntry<S> removed = pendingMap.remove(key);
         if (removed != null && removed.future != null) {
             removed.future.cancel(false);
         }
+        return removed != null;
     }
 
     private void executeIfCurrent(String key, PendingEntry<S> entry, long expectedGeneration) {

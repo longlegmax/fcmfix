@@ -2,19 +2,16 @@ package com.kooritea.fcmfix.xposed;
 
 import android.annotation.SuppressLint;
 import android.app.PendingIntent;
-import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.ViewGroup;
@@ -41,7 +38,6 @@ import com.kooritea.fcmfix.libxposed.XposedHelpers;
 public class ReconnectManagerFix extends XposedModule {
 
     private Class<?> GcmChimeraService;
-    private String GcmChimeraServiceLogMethodName;
     private Boolean startHookFlag = false;
 
 
@@ -65,36 +61,14 @@ public class ReconnectManagerFix extends XposedModule {
     private void startHookGcmServiceStart() {
         this.GcmChimeraService = XposedHelpers.findClass("com.google.android.gms.gcm.GcmChimeraService", classLoader);
         try{
-            for(Method method : this.GcmChimeraService.getMethods()){
-                if(method.getParameterTypes().length == 2){
-                    if(method.getParameterTypes()[0] == String.class && method.getParameterTypes()[1] == Object[].class){
-                        this.GcmChimeraServiceLogMethodName = method.getName();
-                        break;
-                    }
-                }
-            }
             XposedHelpers.findAndHookMethod(this.GcmChimeraService, "onCreate", new XC_MethodHook() {
-                @SuppressLint("UnspecifiedRegisterReceiverFlag")
                 @Override
                 protected void afterHookedMethod(final MethodHookParam param) throws Throwable {
-                    IntentFilter intentFilter = new IntentFilter();
-                    intentFilter.addAction("com.kooritea.fcmfix.log");
-                    if (Build.VERSION.SDK_INT >= 34) {
-                        context.registerReceiver(logBroadcastReceive, intentFilter, Context.RECEIVER_EXPORTED);
-                    } else {
-                        context.registerReceiver(logBroadcastReceive, intentFilter);
-                    }
                     if(startHookFlag){
                         checkVersion();
                     }else {
                         startHookFlag = true;
                     }
-                }
-            });
-            XposedHelpers.findAndHookMethod(this.GcmChimeraService, "onDestroy", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(final MethodHookParam param) {
-                    context.unregisterReceiver(logBroadcastReceive);
                 }
             });
         }catch (Throwable e){
@@ -218,19 +192,6 @@ public class ReconnectManagerFix extends XposedModule {
             }
         });
     }
-
-    private final BroadcastReceiver logBroadcastReceive = new BroadcastReceiver() {
-        public void onReceive(Context context, Intent intent) {
-            String action = intent.getAction();
-            if ("com.kooritea.fcmfix.log".equals(action)) {
-                try{
-                    XposedHelpers.callStaticMethod(GcmChimeraService,GcmChimeraServiceLogMethodName , new Class<?>[]{String.class, Object[].class}, "[fcmfix] " + intent.getStringExtra("text"), null);
-                }catch (Throwable e){
-                    XposedBridge.log("输出日志到fcm失败： "+"[fcmfix] " + intent.getStringExtra("text"));
-                }
-            }
-        }
-    };
 
     private void findAndUpdateHookTarget(final SharedPreferences sharedPreferences){
         final SharedPreferences.Editor editor = sharedPreferences.edit();
