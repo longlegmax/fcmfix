@@ -328,12 +328,18 @@ public final class SystemFreezeController {
                     }
                 }
                 if (userId == 0) {
-                    int importance = am.getPackageImportance(packageName);
-                    if (importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
-                        return true;
-                    }
-                    if (interactive && importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) {
-                        return true;
+                    Method getPackageImportance = findMethod(ActivityManager.class, "getPackageImportance", String.class);
+                    if (getPackageImportance != null) {
+                        Object result = getPackageImportance.invoke(am, packageName);
+                        if (result instanceof Integer) {
+                            int importance = (Integer) result;
+                            if (importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
+                                return true;
+                            }
+                            if (interactive && importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) {
+                                return true;
+                            }
+                        }
                     }
                 }
             }
