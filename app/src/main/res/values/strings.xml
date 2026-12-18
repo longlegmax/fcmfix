@@ -1,3 +1,18 @@
 <resources>
     <string name="app_name">fcmfix</string>
+    <string name="frozen_apps_menu">冻结应用唤醒管理</string>
+    <string name="frozen_apps_title">冻结应用唤醒管理</string>
+    <string name="enable_system_frozen_app">启用系统层冻结应用唤醒</string>
+    <string name="refreeze_delay_title">推送后延迟回冻</string>
+    <string name="refreeze_delay_summary">%1$d 秒（连续推送顺延，前台使用跳过）</string>
+    <string name="frozen_apps_independent_hint">独立名单：需与主界面 FCM 白名单同时勾选才会自动解冻并延迟回冻</string>
+    <string name="frozen_apps_empty">当前未检测到停用、隐藏或暂停的应用</string>
+    <string name="missing_main_allowlist">未在FCM主白名单</string>
+    <string name="refreeze_delay_dialog_title">设置延迟回冻时间</string>
+    <string name="refreeze_delay_custom">自定义秒数…</string>
+    <string name="refreeze_delay_custom_hint">输入 1 到 300 之间的整数（秒）</string>
+    <string name="menu_only_fcm">仅显示包含 FCM 的应用</string>
+    <string name="menu_refresh">刷新列表</string>
+    <string name="menu_select_frozen_in_allowlist">全选已冻结且在白名单的应用</string>
+    <string name="menu_clear_frozen_list">清空冻结唤醒名单</string>
 </resources>

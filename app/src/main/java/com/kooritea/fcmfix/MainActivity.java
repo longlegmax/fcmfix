@@ -5,8 +5,6 @@ import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
-import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
@@ -31,9 +29,6 @@ import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
-import io.github.libxposed.service.XposedService;
-import io.github.libxposed.service.XposedServiceHelper;
-
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -46,49 +41,24 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
+import com.kooritea.fcmfix.util.FcmFixConfig;
+import com.kooritea.fcmfix.util.FcmFixConfigStore;
+import com.kooritea.fcmfix.util.FreezeStateHelper;
 import com.kooritea.fcmfix.util.IceboxUtils;
 
-public class MainActivity extends AppCompatActivity {
+public class MainActivity extends AppCompatActivity implements FcmFixConfigStore.Listener {
     private AppListAdapter appListAdapter;
-    private static XposedService xposedService;
     Set<String> allowList = new HashSet<>();
     JSONObject config = new JSONObject();
 
-    private SharedPreferences getRemotePreferencesOrNull() {
-        if (xposedService == null) {
-            return null;
-        }
-        try {
-            return xposedService.getRemotePreferences("config");
-        } catch (Throwable e) {
-            Log.e("getRemotePreferences", e.toString());
-            return null;
-        }
-    }
-
-    private void initXposedService() {
-        try {
-            XposedServiceHelper.registerListener(new XposedServiceHelper.OnServiceListener() {
-                @Override
-                public void onServiceBind(@NonNull XposedService service) {
-                    xposedService = service;
-                    runOnUiThread(() -> {
-                        loadConfigFromRemotePreferences();
-                        if (appListAdapter != null) {
-                            appListAdapter.notifyDataSetChanged();
-                        }
-                    });
-                }
-
-                @Override
-                public void onServiceDied(@NonNull XposedService service) {
-                    if (xposedService == service) {
-                        xposedService = null;
-                    }
-                }
-            });
-        } catch (Throwable e) {
-            Log.e("initXposedService", e.toString());
+    @Override
+    public void onConfigServiceStateChanged(boolean connected) {
+        if (connected) {
+            loadConfigFromRemotePreferences();
+            if (appListAdapter != null) {
+                appListAdapter.syncAllowFlags(this.allowList);
+            }
+            invalidateOptionsMenu();
         }
     }
 
@@ -113,17 +83,17 @@ public class MainActivity extends AppCompatActivity {
 
     private void loadConfigFromRemotePreferences() {
         ensureDefaultConfigValues();
-        SharedPreferences pref = getRemotePreferencesOrNull();
-        if (pref == null) {
+        if (!FcmFixConfigStore.isServiceConnected()) {
             return;
         }
+        FcmFixConfig.Snapshot snapshot = FcmFixConfigStore.readSnapshot();
         this.allowList.clear();
-        this.allowList.addAll(pref.getStringSet("allowList", new HashSet<>()));
+        this.allowList.addAll(snapshot.allowList);
         try {
             this.config.put("allowList", new JSONArray(this.allowList));
-            this.config.put("disableAutoCleanNotification", pref.getBoolean("disableAutoCleanNotification", false));
-            this.config.put("includeIceBoxDisableApp", pref.getBoolean("includeIceBoxDisableApp", false));
-            this.config.put("noResponseNotification", pref.getBoolean("noResponseNotification", false));
+            this.config.put("disableAutoCleanNotification", snapshot.disableAutoCleanNotification);
+            this.config.put("includeIceBoxDisableApp", snapshot.includeIceBoxDisableApp);
+            this.config.put("noResponseNotification", snapshot.noResponseNotification);
         } catch (JSONException e) {
             Log.e("loadRemoteConfig", e.toString());
         }
@@ -176,14 +146,11 @@ public class MainActivity extends AppCompatActivity {
                 boolean flag = false;
                 AppInfo appInfo = new AppInfo(packageInfo);
                 if (packageInfo.receivers != null) {
-                    for (ActivityInfo  receiverInfo : packageInfo.receivers ){
-                        if(receiverInfo.name.equals("com.google.firebase.iid.FirebaseInstanceIdReceiver") || receiverInfo.name.equals("com.google.android.gms.measurement.AppMeasurementReceiver")){
-                            flag = true;
-                            appInfo.includeFcm = true;
-                            break;
-                        }
+                    if (FreezeStateHelper.hasFcmReceiver(packageInfo)) {
+                        flag = true;
+                        appInfo.includeFcm = true;
                     }
-                }else{
+                } else {
                     continue;
                 }
                 if(allowListSet.contains(appInfo.packageName)){
@@ -235,16 +202,28 @@ public class MainActivity extends AppCompatActivity {
             final ViewHolder holder = new ViewHolder(view);
             holder.appView.setOnClickListener(v -> {
                 int position = holder.getBindingAdapterPosition();
-                AppInfo appInfo = mAppList.get(position);
-                if(appInfo.isAllow){
-                    deleteAppInAllowList(appInfo.packageName);
-                }else{
-                    addAppInAllowList(appInfo.packageName);
+                if (position == RecyclerView.NO_POSITION) {
+                    return;
                 }
-                appInfo.isAllow = !appInfo.isAllow;
-                appListAdapter.notifyDataSetChanged();
+                AppInfo appInfo = mAppList.get(position);
+                boolean targetAllow = !appInfo.isAllow;
+                boolean saved = targetAllow
+                        ? addAppInAllowList(appInfo.packageName)
+                        : deleteAppInAllowList(appInfo.packageName);
+                if (saved) {
+                    appInfo.isAllow = targetAllow;
+                    appListAdapter.notifyDataSetChanged();
+                }
             });
             return holder;
+        }
+
+        @SuppressLint("NotifyDataSetChanged")
+        public void syncAllowFlags(Set<String> latestAllowList) {
+            for (AppInfo appInfo : mAppList) {
+                appInfo.isAllow = latestAllowList.contains(appInfo.packageName);
+            }
+            notifyDataSetChanged();
         }
 
         @Override
@@ -271,7 +250,7 @@ public class MainActivity extends AppCompatActivity {
         RecyclerView recyclerView = findViewById(R.id.recycler_view);
         recyclerView.setLayoutManager(new LinearLayoutManager(this));
 
-        initXposedService();
+        FcmFixConfigStore.addListener(this);
 
         try {
             if (ContextCompat.checkSelfPermission(this, IceboxUtils.SDK_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
@@ -288,42 +267,65 @@ public class MainActivity extends AppCompatActivity {
         }, 1000);
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        loadConfigFromRemotePreferences();
+        if (appListAdapter != null) {
+            appListAdapter.syncAllowFlags(this.allowList);
+        }
+        invalidateOptionsMenu();
+    }
+
+    @Override
+    protected void onDestroy() {
+        FcmFixConfigStore.removeListener(this);
+        super.onDestroy();
+    }
+
     @Nullable
     @Override
     public View onCreateView(@Nullable View parent, @NonNull String name, @NonNull Context context, @NonNull AttributeSet attrs) {
         return super.onCreateView(parent, name, context, attrs);
     }
 
-    private void addAppInAllowList(String packageName){
+    private boolean addAppInAllowList(String packageName){
         this.allowList.add(packageName);
-        this.updateConfig();
-    }
-    private void deleteAppInAllowList(String packageName){
-        this.allowList.remove(packageName);
-        this.updateConfig();
+        if (!this.updateConfig()) {
+            this.allowList.remove(packageName);
+            return false;
+        }
+        return true;
     }
 
-    private void updateConfig(){
+    private boolean deleteAppInAllowList(String packageName){
+        this.allowList.remove(packageName);
+        if (!this.updateConfig()) {
+            this.allowList.add(packageName);
+            return false;
+        }
+        return true;
+    }
+
+    private boolean updateConfig(){
         try {
-            SharedPreferences pref = getRemotePreferencesOrNull();
-            if (pref == null) {
-                throw new IllegalStateException("XposedService 未连接，无法写入远程配置");
-            }
-            this.config.put("allowList", new JSONArray(this.allowList));
-            boolean saved = pref.edit()
-                    .putBoolean("init", true)
-                    .putStringSet("allowList", new HashSet<>(this.allowList))
-                    .putBoolean("disableAutoCleanNotification", this.config.getBoolean("disableAutoCleanNotification"))
-                    .putBoolean("includeIceBoxDisableApp", this.config.getBoolean("includeIceBoxDisableApp"))
-                    .putBoolean("noResponseNotification", this.config.getBoolean("noResponseNotification"))
-                    .commit();
-            if (!saved) {
-                throw new IllegalStateException("配置写入失败");
-            }
-            this.sendBroadcast(new Intent("com.kooritea.fcmfix.update.config"));
+            boolean disableAutoClean = this.config.optBoolean("disableAutoCleanNotification", false);
+            boolean includeIceBox = this.config.optBoolean("includeIceBoxDisableApp", false);
+            boolean noResponse = this.config.optBoolean("noResponseNotification", false);
+            Set<String> allowSnapshot = new HashSet<>(this.allowList);
+            FcmFixConfig.Snapshot saved = FcmFixConfigStore.update(this, snapshot -> {
+                snapshot.allowList.clear();
+                snapshot.allowList.addAll(allowSnapshot);
+                snapshot.disableAutoCleanNotification = disableAutoClean;
+                snapshot.includeIceBoxDisableApp = includeIceBox;
+                snapshot.noResponseNotification = noResponse;
+            });
+            this.config.put("allowList", new JSONArray(saved.allowList));
+            return true;
         } catch (Throwable e) {
             Log.e("updateConfig",e.toString());
             new AlertDialog.Builder(this).setTitle("更新配置文件失败").setMessage(e.getMessage()).show();
+            return false;
         }
     }
 
@@ -334,6 +336,8 @@ public class MainActivity extends AppCompatActivity {
         menu.add("阻止应用停止时自动清除通知").setCheckable(true);
 
         menu.add("允许唤醒被冰箱冻结的应用").setCheckable(true);
+
+        menu.add(getString(R.string.frozen_apps_menu));
 
 //        menu.add("目标无响应时代发提示通知").setCheckable(true);
 
@@ -366,6 +370,12 @@ public class MainActivity extends AppCompatActivity {
                     item.setChecked(false);
                 }
             }
+            if(getString(R.string.frozen_apps_menu).equals(item.getTitle())){
+                item.setOnMenuItemClickListener(menuItem -> {
+                    startActivity(new Intent(MainActivity.this, FrozenAppsActivity.class));
+                    return true;
+                });
+            }
             if("目标无响应时代发提示通知".equals(item.getTitle())){
                 try {
                     item.setChecked(this.config.getBoolean("noResponseNotification"));
@@ -375,13 +385,21 @@ public class MainActivity extends AppCompatActivity {
             }
             if("全选包含 FCM 的应用".equals(item.getTitle())){
                 item.setOnMenuItemClickListener(menuItem -> {
+                    if (appListAdapter == null) {
+                        return false;
+                    }
+                    Set<String> prevAllow = new HashSet<>(this.allowList);
                     for(AppInfo appInfo : appListAdapter.mAppList){
                         if(appInfo.includeFcm){
-                            addAppInAllowList(appInfo.packageName);
-                            appInfo.isAllow = true;
+                            this.allowList.add(appInfo.packageName);
                         }
                     }
-                    appListAdapter.notifyDataSetChanged();
+                    if (updateConfig()) {
+                        appListAdapter.syncAllowFlags(this.allowList);
+                    } else {
+                        this.allowList.clear();
+                        this.allowList.addAll(prevAllow);
+                    }
                     return false;
                 });
             }
@@ -410,25 +428,34 @@ public class MainActivity extends AppCompatActivity {
             );
         }
         if(menuItem.getTitle().equals("阻止应用停止时自动清除通知")){
+            boolean prev = this.config.optBoolean("disableAutoCleanNotification", false);
             try {
                 this.config.put("disableAutoCleanNotification", !menuItem.isChecked());
-                this.updateConfig();
+                if (!this.updateConfig()) {
+                    this.config.put("disableAutoCleanNotification", prev);
+                }
             } catch (JSONException e) {
                 Log.e("onOptionsItemSelected",e.toString());
             }
         }
         if(menuItem.getTitle().equals("允许唤醒被冰箱冻结的应用")){
+            boolean prev = this.config.optBoolean("includeIceBoxDisableApp", false);
             try {
                 this.config.put("includeIceBoxDisableApp", !menuItem.isChecked());
-                this.updateConfig();
+                if (!this.updateConfig()) {
+                    this.config.put("includeIceBoxDisableApp", prev);
+                }
             } catch (JSONException e) {
                 Log.e("onOptionsItemSelected",e.toString());
             }
         }
         if(menuItem.getTitle().equals("目标无响应时代发提示通知")){
+            boolean prev = this.config.optBoolean("noResponseNotification", false);
             try {
                 this.config.put("noResponseNotification", !menuItem.isChecked());
-                this.updateConfig();
+                if (!this.updateConfig()) {
+                    this.config.put("noResponseNotification", prev);
+                }
             } catch (JSONException e) {
                 Log.e("onOptionsItemSelected",e.toString());
             }

@@ -14,14 +14,24 @@ import androidx.core.app.NotificationManagerCompat;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 import com.kooritea.fcmfix.libxposed.XC_MethodHook;
 import com.kooritea.fcmfix.libxposed.XposedBridge;
 import com.kooritea.fcmfix.libxposed.XposedHelpers;
 
+import com.kooritea.fcmfix.util.FcmFixConfig;
 import com.kooritea.fcmfix.util.IceboxUtils;
+import com.kooritea.fcmfix.util.SystemFreezeController;
 import com.kooritea.fcmfix.util.XposedUtils;
 
 public class BroadcastFix extends XposedModule {
+    private static final ExecutorService UNFREEZE_EXECUTOR = Executors.newCachedThreadPool(r -> {
+        Thread thread = new Thread(r, "fcmfix-unfreeze");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     public BroadcastFix(ClassLoader classLoader) {
         super(classLoader);
@@ -112,19 +122,41 @@ public class BroadcastFix extends XposedModule {
             }
         }
         if(targetMethod != null && intent_args_index != 0 & appOp_args_index != 0 && targetMethod.getParameters()[intent_args_index].getType() == Intent.class && targetMethod.getParameters()[appOp_args_index].getType() == int.class){
-            createBroadcastIntentLockedHooker(intent_args_index,appOp_args_index,targetMethod);
+            int userId_args_index = -1;
+            Parameter[] allParams = targetMethod.getParameters();
+            for (int idx = 0; idx < allParams.length; idx++) {
+                if ("userId".equals(allParams[idx].getName()) && allParams[idx].getType() == int.class) {
+                    userId_args_index = idx;
+                    break;
+                }
+            }
+            createBroadcastIntentLockedHooker(intent_args_index, appOp_args_index, userId_args_index, targetMethod);
         } else {
             printLog("broadcastIntentLocked hook 位置查找失败，fcmfix将不会工作。");
         }
     }
 
-    protected void createBroadcastIntentLockedHooker(int intent_args_index, int appOp_args_index, Method method){
+    private static Object getCancelBroadcastResult(Method method) {
+        Class<?> returnType = method.getReturnType();
+        if (returnType == int.class || returnType == Integer.class) {
+            return 0;
+        }
+        if (returnType == boolean.class || returnType == Boolean.class) {
+            return false;
+        }
+        return null;
+    }
+
+    protected void createBroadcastIntentLockedHooker(int intent_args_index, int appOp_args_index, int userId_args_index, Method method){
         printLog("Android API: " + Build.VERSION.SDK_INT);
         printLog("appOp_args_index: " + appOp_args_index);
         printLog("intent_args_index: " + intent_args_index);
+        printLog("userId_args_index: " + userId_args_index);
         printLog("hook target: " + method.getDeclaringClass().getName());
         final int finalIntent_args_index = intent_args_index;
         final int finalAppOp_args_index = appOp_args_index;
+        final int finalUserId_args_index = userId_args_index;
+        final Object cancelResult = getCancelBroadcastResult(method);
 
         XposedBridge.hookMethod(method,new XC_MethodHook() {
             @Override
@@ -150,9 +182,25 @@ public class BroadcastFix extends XposedModule {
                             methodHookParam.args[finalAppOp_args_index] = 11;
                         }
                         intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-                        if (getBooleanConfig("includeIceBoxDisableApp",false) && !IceboxUtils.isAppEnabled(context, target)) {
+
+                        int userId = 0;
+                        if (finalUserId_args_index >= 0 && finalUserId_args_index < methodHookParam.args.length
+                                && methodHookParam.args[finalUserId_args_index] instanceof Integer) {
+                            userId = SystemFreezeController.normalizeUserId((Integer) methodHookParam.args[finalUserId_args_index]);
+                        }
+                        final int finalUserId = userId;
+
+                        boolean useSystemUnfreeze = getBooleanConfig(
+                                FcmFixConfig.KEY_ENABLE_SYSTEM_FROZEN_APP,
+                                FcmFixConfig.DEFAULT_ENABLE_SYSTEM_FROZEN_APP
+                        ) && targetIsSystemUnfreezeAllow(target);
+
+                        if (useSystemUnfreeze) {
+                            handleSystemFrozenBroadcast(methodHookParam, target, finalUserId, cancelResult);
+                            return;
+                        } else if (getBooleanConfig("includeIceBoxDisableApp",false) && !IceboxUtils.isAppEnabled(context, target)) {
                             printLog("Waiting for IceBox to activate the app: " + target, true);
-                            methodHookParam.setResult(false);
+                            methodHookParam.setResult(cancelResult);
                             new Thread(() -> {
                                 IceboxUtils.activeApp(context, target);
                                 for (int i1 = 0; i1 < 300; i1++) {
@@ -182,6 +230,97 @@ public class BroadcastFix extends XposedModule {
                         }
                         // cos15 unfreeze
                         OplusProxyFix.unfreeze(target);
+                    }
+                }
+            }
+        });
+    }
+
+    private void handleSystemFrozenBroadcast(
+            XC_MethodHook.MethodHookParam methodHookParam,
+            String target,
+            int userId,
+            Object cancelResult
+    ) {
+        int delaySeconds = FcmFixConfig.clampRefreezeDelaySeconds(getIntConfig(
+                FcmFixConfig.KEY_SYSTEM_REFREEZE_DELAY_SECONDS,
+                FcmFixConfig.DEFAULT_REFREEZE_DELAY_SECONDS
+        ));
+        String key = SystemFreezeController.keyOf(target, userId);
+        SystemFreezeController.FreezeSnapshot snapshot = null;
+        boolean extendedPending = false;
+        synchronized (SystemFreezeController.getPackageLock(key)) {
+            if (SystemFreezeController.extendPendingRefreeze(target, userId, delaySeconds)) {
+                extendedPending = true;
+            } else {
+                snapshot = SystemFreezeController.captureFreezeSnapshot(context, target, userId);
+            }
+        }
+        if (extendedPending) {
+            printLog("[system-freeze] Extended refreeze timer (" + delaySeconds + "s) for " + target, true);
+            printLog("Send Forced Start Broadcast: " + target, true);
+            OplusProxyFix.unfreeze(target);
+            return;
+        }
+        if (snapshot == null || !snapshot.isFrozen()) {
+            printLog("Send Forced Start Broadcast: " + target, true);
+            OplusProxyFix.unfreeze(target);
+            return;
+        }
+
+        printLog("[system-freeze] Unfreezing " + target + " (" + snapshot.state.formatStateLabel() + ")", true);
+        methodHookParam.setResult(cancelResult);
+        UNFREEZE_EXECUTOR.submit(() -> {
+            SystemFreezeController.FreezeSnapshot recordedSnapshot = null;
+            synchronized (SystemFreezeController.getPackageLock(key)) {
+                if (SystemFreezeController.extendPendingRefreeze(target, userId, delaySeconds)) {
+                    printLog("[system-freeze] Concurrent unfreeze detected, extended timer for " + target, true);
+                } else {
+                    SystemFreezeController.FreezeSnapshot fresh = SystemFreezeController.captureFreezeSnapshot(context, target, userId);
+                    if (fresh.isFrozen()) {
+                        recordedSnapshot = SystemFreezeController.unfreeze(
+                                context,
+                                classLoader,
+                                fresh,
+                                msg -> printLog(msg, true)
+                        );
+                        if (recordedSnapshot != null && recordedSnapshot.isFrozen()) {
+                            SystemFreezeController.scheduleDelayedRefreeze(
+                                    context,
+                                    classLoader,
+                                    recordedSnapshot,
+                                    delaySeconds,
+                                    msg -> printLog(msg, true)
+                            );
+                        }
+                    }
+                }
+            }
+            for (int poll = 0; poll < 20; poll++) {
+                if (!SystemFreezeController.isStillFrozen(context, target, userId)) {
+                    break;
+                }
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            try {
+                if (!SystemFreezeController.isStillFrozen(context, target, userId)) {
+                    printLog("Send Forced Start Broadcast: " + target, true);
+                } else {
+                    printLog("[system-freeze] Unfreeze wait timed out: " + target, true);
+                }
+                OplusProxyFix.unfreeze(target);
+                XposedBridge.invokeOriginalMethod(methodHookParam.method, methodHookParam.thisObject, methodHookParam.args);
+            } catch (Throwable e) {
+                printLog("Send Forced Start Broadcast Error: " + target + " " + e.getMessage(), true);
+            } finally {
+                if (recordedSnapshot != null && recordedSnapshot.isFrozen()) {
+                    synchronized (SystemFreezeController.getPackageLock(key)) {
+                        SystemFreezeController.extendPendingRefreeze(target, userId, delaySeconds);
                     }
                 }
             }

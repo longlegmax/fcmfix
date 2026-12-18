@@ -22,19 +22,23 @@ import com.kooritea.fcmfix.libxposed.XposedBridge;
 import com.kooritea.fcmfix.libxposed.XposedHelpers;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static android.content.Context.NOTIFICATION_SERVICE;
+
+import com.kooritea.fcmfix.util.FcmFixConfig;
 
 public abstract class XposedModule {
     private static String selfPackageName = "UNKNOWN";
 
     protected final ClassLoader classLoader;
-    public static Set<String> allowList = null;
+    public static volatile Set<String> allowList = null;
+    public static volatile Set<String> systemUnfreezeAllowList = null;
     static final String TAG = "FcmFix";
-    private static final HashMap<String, Object> config = new HashMap<>();
+    private static final ConcurrentHashMap<String, Object> config = new ConcurrentHashMap<>();
 
     @SuppressLint("StaticFieldLeak")
     protected static Context context = null;
@@ -156,10 +160,22 @@ public abstract class XposedModule {
         if ("com.kooritea.fcmfix".equals(packageName)) {
             return true;
         }
-        if (allowList != null) {
-            return allowList.contains(packageName);
+        Set<String> currentAllowList = allowList;
+        if (currentAllowList != null) {
+            return currentAllowList.contains(packageName);
         }
         return false;
+    }
+
+    protected boolean targetIsSystemUnfreezeAllow(String packageName) {
+        if (config.get("init") == null) {
+            this.checkUserDeviceUnlockAndUpdateConfig();
+        }
+        if (packageName == null) {
+            return false;
+        }
+        Set<String> currentSystemList = systemUnfreezeAllowList;
+        return currentSystemList != null && currentSystemList.contains(packageName);
     }
 
     protected boolean getBooleanConfig(String key, boolean defaultValue) {
@@ -170,7 +186,18 @@ public abstract class XposedModule {
             return defaultValue;
         }
         Object value = config.get(key);
-        return value == null ? defaultValue : (Boolean) value;
+        return value instanceof Boolean ? (Boolean) value : defaultValue;
+    }
+
+    protected int getIntConfig(String key, int defaultValue) {
+        if (config.get("init") == null) {
+            this.checkUserDeviceUnlockAndUpdateConfig();
+        }
+        if (config.get("init") == null) {
+            return defaultValue;
+        }
+        Object value = config.get(key);
+        return value instanceof Integer ? (Integer) value : defaultValue;
     }
 
     protected static void onUpdateConfig() {
@@ -180,18 +207,38 @@ public abstract class XposedModule {
                 public void run() {
                     super.run();
                     try {
-                        SharedPreferences remotePreferences = XposedBridge.getRemotePreferences("config");
+                        SharedPreferences remotePreferences = XposedBridge.getRemotePreferences(FcmFixConfig.PREF_NAME);
                         if (remotePreferences == null) {
                             throw new IllegalStateException("remotePreferences 不可用");
                         }
-                        allowList = remotePreferences.getStringSet("allowList", allowList == null ? new HashSet<>() : allowList);
-                        if (allowList != null && "android".equals(getSelfPackageName())) {
-                            printLog("[Modern Xposed API]onUpdateConfig allowList size: " + allowList.size());
+                        Set<String> loadedAllow = remotePreferences.getStringSet(FcmFixConfig.KEY_ALLOW_LIST, null);
+                        if (loadedAllow != null) {
+                            allowList = Collections.unmodifiableSet(new HashSet<>(loadedAllow));
+                        } else if (allowList == null) {
+                            allowList = Collections.emptySet();
                         }
-                        config.put("disableAutoCleanNotification", remotePreferences.getBoolean("disableAutoCleanNotification", false));
-                        config.put("includeIceBoxDisableApp", remotePreferences.getBoolean("includeIceBoxDisableApp", false));
-                        config.put("noResponseNotification", remotePreferences.getBoolean("noResponseNotification", false));
-                        config.put("init", true);
+                        Set<String> loadedSystemUnfreeze = remotePreferences.getStringSet(FcmFixConfig.KEY_SYSTEM_UNFREEZE_ALLOW_LIST, null);
+                        if (loadedSystemUnfreeze != null) {
+                            systemUnfreezeAllowList = Collections.unmodifiableSet(new HashSet<>(loadedSystemUnfreeze));
+                        } else if (systemUnfreezeAllowList == null) {
+                            systemUnfreezeAllowList = Collections.emptySet();
+                        }
+                        if ("android".equals(getSelfPackageName())) {
+                            printLog("[Modern Xposed API]onUpdateConfig allowList size: " + allowList.size()
+                                    + ", systemUnfreezeAllowList size: " + systemUnfreezeAllowList.size());
+                        }
+                        config.put(FcmFixConfig.KEY_DISABLE_AUTO_CLEAN_NOTIFICATION,
+                                remotePreferences.getBoolean(FcmFixConfig.KEY_DISABLE_AUTO_CLEAN_NOTIFICATION, false));
+                        config.put(FcmFixConfig.KEY_INCLUDE_ICEBOX_DISABLE_APP,
+                                remotePreferences.getBoolean(FcmFixConfig.KEY_INCLUDE_ICEBOX_DISABLE_APP, false));
+                        config.put(FcmFixConfig.KEY_NO_RESPONSE_NOTIFICATION,
+                                remotePreferences.getBoolean(FcmFixConfig.KEY_NO_RESPONSE_NOTIFICATION, false));
+                        config.put(FcmFixConfig.KEY_ENABLE_SYSTEM_FROZEN_APP,
+                                remotePreferences.getBoolean(FcmFixConfig.KEY_ENABLE_SYSTEM_FROZEN_APP, FcmFixConfig.DEFAULT_ENABLE_SYSTEM_FROZEN_APP));
+                        config.put(FcmFixConfig.KEY_SYSTEM_REFREEZE_DELAY_SECONDS,
+                                FcmFixConfig.clampRefreezeDelaySeconds(
+                                        remotePreferences.getInt(FcmFixConfig.KEY_SYSTEM_REFREEZE_DELAY_SECONDS, FcmFixConfig.DEFAULT_REFREEZE_DELAY_SECONDS)));
+                        config.put(FcmFixConfig.KEY_INIT, true);
                     } catch (Throwable e) {
                         printLog("通过现代Xposed API读取配置失败: " + e.getMessage());
                     }
