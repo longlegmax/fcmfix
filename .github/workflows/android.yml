@@ -3,7 +3,6 @@ name: Android CI
 on:
   push:
     branches: [ "master" ]
-  workflow_dispatch:
 
 jobs:
   build:
@@ -40,7 +39,33 @@ jobs:
         echo "BUILD_TOOL_VERSION=$BUILD_TOOL_VERSION" >> $GITHUB_ENV
         echo Last build tool version is: $BUILD_TOOL_VERSION
 
+    - name: Check signing and release secrets
+      shell: bash
+      env:
+        SIGNINGKEYBASE64: ${{ secrets.SIGNINGKEYBASE64 }}
+        ALIAS: ${{ secrets.ALIAS }}
+        KEYSTOREPASSWORD: ${{ secrets.KEYSTOREPASSWORD }}
+        RELEASE_TOKEN: ${{ secrets.TOKEN }}
+        LSPOSED_TOKEN: ${{ secrets.TOKEN_CLASSIC }}
+      run: |
+        if [ -n "$SIGNINGKEYBASE64" ] && [ -n "$ALIAS" ] && [ -n "$KEYSTOREPASSWORD" ]; then
+          echo "HAS_SIGNING_KEY=true" >> "$GITHUB_ENV"
+        else
+          echo "HAS_SIGNING_KEY=false" >> "$GITHUB_ENV"
+        fi
+        if [ -n "$RELEASE_TOKEN" ]; then
+          echo "HAS_RELEASE_TOKEN=true" >> "$GITHUB_ENV"
+        else
+          echo "HAS_RELEASE_TOKEN=false" >> "$GITHUB_ENV"
+        fi
+        if [ -n "$LSPOSED_TOKEN" ]; then
+          echo "HAS_LSPOSED_TOKEN=true" >> "$GITHUB_ENV"
+        else
+          echo "HAS_LSPOSED_TOKEN=false" >> "$GITHUB_ENV"
+        fi
+
     - name: Sign APK
+      if: env.HAS_SIGNING_KEY == 'true'
       uses: r0adkll/sign-android-release@v1
       with:
         releaseDirectory: ${{ github.workspace }}/app/build/outputs/apk/release
@@ -50,6 +75,35 @@ jobs:
         keyPassword: ${{ secrets.KEYPASSWORD }}
       env:
         BUILD_TOOLS_VERSION: ${{ env.BUILD_TOOL_VERSION }}
+
+    - name: Sign APK with fallback debug key
+      if: env.HAS_SIGNING_KEY != 'true'
+      shell: bash
+      run: |
+        BUILD_TOOLS_DIR="/usr/local/lib/android/sdk/build-tools/${{ env.BUILD_TOOL_VERSION }}"
+        RELEASE_DIR="${{ github.workspace }}/app/build/outputs/apk/release"
+        KEYSTORE_PATH="${{ runner.temp }}/ci-debug.jks"
+        rm -f "$KEYSTORE_PATH"
+        keytool -genkeypair -noprompt \
+          -keystore "$KEYSTORE_PATH" \
+          -storepass android \
+          -alias androiddebugkey \
+          -keypass android \
+          -keyalg RSA \
+          -keysize 2048 \
+          -validity 10000 \
+          -dname "CN=Android Debug,O=Android,C=US"
+        "$BUILD_TOOLS_DIR/zipalign" -f -v -p 4 \
+          "$RELEASE_DIR/app-release-unsigned.apk" \
+          "$RELEASE_DIR/app-release-unsigned-aligned.apk"
+        "$BUILD_TOOLS_DIR/apksigner" sign \
+          --ks "$KEYSTORE_PATH" \
+          --ks-key-alias androiddebugkey \
+          --ks-pass pass:android \
+          --key-pass pass:android \
+          --out "$RELEASE_DIR/app-release-unsigned-signed.apk" \
+          "$RELEASE_DIR/app-release-unsigned-aligned.apk"
+        rm -f "$KEYSTORE_PATH"
 
     - name: Renamae
       run: mv ${{ github.workspace }}/app/build/outputs/apk/release/app-release-unsigned-signed.apk ${{ github.workspace }}/app/build/outputs/apk/release/fcmfix-ci-${{ env.VERSION_NAME }}.apk
@@ -61,6 +115,7 @@ jobs:
         path: ${{ github.workspace }}/app/build/outputs/apk/release/fcmfix-ci-${{ env.VERSION_NAME }}.apk
 
     - name: Release
+      if: env.HAS_SIGNING_KEY == 'true' && env.HAS_RELEASE_TOKEN == 'true'
       uses: softprops/action-gh-release@v2
       with:
         name: "Auto Release ${{ env.VERSION_NAME }}"
@@ -71,13 +126,14 @@ jobs:
     
     - uses: dorny/paths-filter@v3
       id: changes
+      if: env.HAS_SIGNING_KEY == 'true' && env.HAS_LSPOSED_TOKEN == 'true'
       with:
         filters: |
           src:
             - 'app/build.gradle'
 
     - name: Release lsposed module repository
-      if: steps.changes.outputs.src == 'true'
+      if: env.HAS_SIGNING_KEY == 'true' && env.HAS_LSPOSED_TOKEN == 'true' && steps.changes.outputs.src == 'true'
       uses: softprops/action-gh-release@v2
       with:
         name: "Auto Release ${{ env.VERSION_NAME }}"
