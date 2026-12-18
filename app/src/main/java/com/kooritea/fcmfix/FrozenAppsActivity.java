@@ -63,6 +63,8 @@ public class FrozenAppsActivity extends AppCompatActivity implements FcmFixConfi
     private FrozenAppsAdapter adapter;
 
     private boolean onlyShowFcm = false;
+    private boolean isLoading = false;
+    private int loadGeneration = 0;
     private boolean updatingToggleProgrammatically = false;
     private boolean loadedWithConnectedService = false;
     private FcmFixConfig.Snapshot configSnapshot = new FcmFixConfig.Snapshot();
@@ -219,6 +221,9 @@ public class FrozenAppsActivity extends AppCompatActivity implements FcmFixConfi
 
     @Override
     public void onConfigServiceStateChanged(boolean connected) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
         if (connected) {
             if (!loadedWithConnectedService) {
                 reloadAll();
@@ -248,6 +253,11 @@ public class FrozenAppsActivity extends AppCompatActivity implements FcmFixConfi
     }
 
     private void reloadAll() {
+        if (isFinishing() || isDestroyed() || loadExecutor.isShutdown()) {
+            return;
+        }
+        final int requestGeneration = ++loadGeneration;
+        isLoading = true;
         progressBar.setVisibility(View.VISIBLE);
         recyclerView.setVisibility(View.GONE);
         tvEmpty.setVisibility(View.GONE);
@@ -262,42 +272,61 @@ public class FrozenAppsActivity extends AppCompatActivity implements FcmFixConfi
         final Set<String> mainAllowCopy = new HashSet<>(configSnapshot.allowList);
 
         loadExecutor.submit(() -> {
-            List<FrozenAppEntry> scanned = scanPackages(systemAllowCopy, mainAllowCopy);
+            List<FrozenAppEntry> scanned;
+            try {
+                scanned = scanPackages(systemAllowCopy, mainAllowCopy);
+            } catch (Throwable e) {
+                Log.e(TAG, "scanPackages failed", e);
+                scanned = new ArrayList<>();
+            }
+            final List<FrozenAppEntry> finalScanned = scanned;
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) {
+                if (isFinishing() || isDestroyed() || requestGeneration != loadGeneration) {
                     return;
                 }
-                allEntries.clear();
-                allEntries.addAll(scanned);
-                syncFlagsFromSnapshot();
+                isLoading = false;
                 progressBar.setVisibility(View.GONE);
+                allEntries.clear();
+                allEntries.addAll(finalScanned);
+                syncFlagsFromSnapshot();
             });
         });
     }
 
     private List<FrozenAppEntry> scanPackages(Set<String> systemAllow, Set<String> mainAllow) {
         PackageManager pm = getPackageManager();
-        List<PackageInfo> packages = pm.getInstalledPackages(FreezeStateHelper.QUERY_ALL_FLAGS);
+        List<PackageInfo> packages = pm.getInstalledPackages(FreezeStateHelper.QUERY_ALL_WITH_RECEIVERS_FLAGS);
         List<FrozenAppEntry> result = new ArrayList<>();
         String selfPkg = getPackageName();
 
-        for (PackageInfo pkgInfo : packages) {
-            if (pkgInfo == null || pkgInfo.applicationInfo == null || selfPkg.equals(pkgInfo.packageName)) {
-                continue;
+        if (packages != null) {
+            for (PackageInfo pkgInfo : packages) {
+                if (pkgInfo == null || pkgInfo.applicationInfo == null || selfPkg.equals(pkgInfo.packageName)) {
+                    continue;
+                }
+                FreezeStateHelper.AppFreezeState freezeState = FreezeStateHelper.inspectApplicationInfo(pm, pkgInfo.applicationInfo);
+                if (!freezeState.installedForUser) {
+                    continue;
+                }
+                boolean inSystemList = systemAllow.contains(pkgInfo.packageName);
+                if (!freezeState.isFrozen() && !inSystemList) {
+                    continue;
+                }
+                String label = pkgInfo.packageName;
+                Drawable icon = null;
+                try {
+                    CharSequence loadedLabel = pkgInfo.applicationInfo.loadLabel(pm);
+                    if (loadedLabel != null) {
+                        label = loadedLabel.toString();
+                    }
+                    icon = pkgInfo.applicationInfo.loadIcon(pm);
+                } catch (Throwable e) {
+                    Log.w(TAG, "Failed to load label/icon for " + pkgInfo.packageName, e);
+                }
+                boolean hasFcm = FreezeStateHelper.hasFcmReceiver(pkgInfo);
+                boolean inMainAllow = mainAllow.contains(pkgInfo.packageName);
+                result.add(new FrozenAppEntry(label, pkgInfo.packageName, icon, freezeState, hasFcm, inSystemList, inMainAllow));
             }
-            FreezeStateHelper.AppFreezeState freezeState = FreezeStateHelper.inspectApplicationInfo(pm, pkgInfo.applicationInfo);
-            if (!freezeState.installedForUser) {
-                continue;
-            }
-            boolean inSystemList = systemAllow.contains(pkgInfo.packageName);
-            if (!freezeState.isFrozen() && !inSystemList) {
-                continue;
-            }
-            String label = pkgInfo.applicationInfo.loadLabel(pm).toString();
-            Drawable icon = pkgInfo.applicationInfo.loadIcon(pm);
-            boolean hasFcm = FreezeStateHelper.hasFcmReceiver(pkgInfo);
-            boolean inMainAllow = mainAllow.contains(pkgInfo.packageName);
-            result.add(new FrozenAppEntry(label, pkgInfo.packageName, icon, freezeState, hasFcm, inSystemList, inMainAllow));
         }
 
         Collator collator = Collator.getInstance(Locale.getDefault());
@@ -327,7 +356,8 @@ public class FrozenAppsActivity extends AppCompatActivity implements FcmFixConfi
             }
         }
         adapter.notifyDataSetChanged();
-        if (progressBar.getVisibility() != View.VISIBLE) {
+        if (!isLoading) {
+            progressBar.setVisibility(View.GONE);
             boolean empty = displayedEntries.isEmpty();
             tvEmpty.setVisibility(empty ? View.VISIBLE : View.GONE);
             recyclerView.setVisibility(empty ? View.GONE : View.VISIBLE);
@@ -445,7 +475,7 @@ public class FrozenAppsActivity extends AppCompatActivity implements FcmFixConfi
             return true;
         }
         if (id == MENU_ID_SELECT_ELIGIBLE) {
-            if (progressBar.getVisibility() == View.VISIBLE) {
+            if (isLoading) {
                 return true;
             }
             boolean saved = updateConfigSafely(snapshot -> {
@@ -461,7 +491,7 @@ public class FrozenAppsActivity extends AppCompatActivity implements FcmFixConfi
             return true;
         }
         if (id == MENU_ID_CLEAR_LIST) {
-            if (progressBar.getVisibility() == View.VISIBLE) {
+            if (isLoading) {
                 return true;
             }
             boolean saved = updateConfigSafely(snapshot -> snapshot.systemUnfreezeAllowList.clear());

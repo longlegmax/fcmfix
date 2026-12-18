@@ -18,6 +18,7 @@ import java.util.List;
 public final class FreezeStateHelper {
     public static final int PRIVATE_FLAG_HIDDEN = 1;
     public static final int QUERY_ALL_FLAGS = PackageManager.MATCH_UNINSTALLED_PACKAGES | PackageManager.MATCH_DISABLED_COMPONENTS;
+    public static final int QUERY_ALL_WITH_RECEIVERS_FLAGS = QUERY_ALL_FLAGS | PackageManager.GET_RECEIVERS;
 
     private static final String FCM_RECEIVER = "com.google.firebase.iid.FirebaseInstanceIdReceiver";
     private static final String GMS_MEASUREMENT_RECEIVER = "com.google.android.gms.measurement.AppMeasurementReceiver";
