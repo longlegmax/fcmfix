@@ -3,70 +3,57 @@ package com.kooritea.fcmfix.libxposed;
 import android.content.SharedPreferences;
 import android.util.Log;
 
-import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
+import java.lang.reflect.Executable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedInterface;
 
 public final class XposedBridge {
 
-    private static XposedInterface xposedInterface;
-    private static final Map<Member, List<XC_MethodHook>> HOOKS = new ConcurrentHashMap<>();
+    private static volatile XposedInterface xposedInterface;
+    private static final Set<HookHandleWrapper> ACTIVE_HANDLES = ConcurrentHashMap.newKeySet();
 
     private XposedBridge() {
     }
 
     public static void init(XposedInterface xposed) {
+        if (xposed == null) {
+            throw new IllegalArgumentException("xposedInterface must not be null");
+        }
         xposedInterface = xposed;
     }
 
     public static void log(String text) {
-        android.util.Log.i("fcmfix", text);
+        Log.i("fcmfix", text);
     }
 
     public static SharedPreferences getRemotePreferences(String group) {
-        ensureInit();
-        return xposedInterface.getRemotePreferences(group);
+        return requireInit().getRemotePreferences(group);
     }
 
     public static XC_MethodHook.Unhook hookMethod(Member member, XC_MethodHook callback) {
-        ensureInit();
+        XposedInterface xposed = requireInit();
         if (!(member instanceof Method) && !(member instanceof Constructor<?>)) {
             throw new IllegalArgumentException("Only Method/Constructor can be hooked");
         }
+        if (callback == null) {
+            throw new IllegalArgumentException("Hook callback must not be null");
+        }
 
-        HOOKS.computeIfAbsent(member, k -> new ArrayList<>()).add(callback);
-
-        XposedInterface.HookHandle handle = xposedInterface.hook((java.lang.reflect.Executable) member)
+        XposedInterface.HookHandle handle = xposed.hook((Executable) member)
                 .intercept(chain -> {
                     XC_MethodHook.MethodHookParam param = new XC_MethodHook.MethodHookParam();
-                    param.method = (Member) chain.getExecutable();
+                    param.method = chain.getExecutable();
                     param.thisObject = chain.getThisObject();
                     param.args = chain.getArgs().toArray(new Object[0]);
 
-                    List<XC_MethodHook> callbacks = HOOKS.get(member);
-                    if (callbacks == null || callbacks.isEmpty()) {
-                        return chain.proceed(param.args);
-                    }
-
-                    int beforeCount = 0;
-                    for (XC_MethodHook hook : callbacks) {
-                        hook.beforeHookedMethod(param);
-                        beforeCount++;
-                        if (param.isReturnEarly()) {
-                            break;
-                        }
-                    }
-
+                    callback.beforeHookedMethod(param);
                     if (!param.isReturnEarly()) {
                         try {
                             param.setResult(chain.proceed(param.args));
@@ -75,10 +62,7 @@ public final class XposedBridge {
                         }
                         param.resetReturnEarly();
                     }
-
-                    for (int i = beforeCount - 1; i >= 0; i--) {
-                        callbacks.get(i).afterHookedMethod(param);
-                    }
+                    callback.afterHookedMethod(param);
 
                     if (param.hasThrowable()) {
                         throw param.getThrowable();
@@ -86,56 +70,69 @@ public final class XposedBridge {
                     return param.getResult();
                 });
 
-        return callback.new Unhook(new HookHandleWrapper(member, callback, handle));
+        HookHandleWrapper wrapper = new HookHandleWrapper(handle);
+        ACTIVE_HANDLES.add(wrapper);
+        return callback.new Unhook(wrapper);
+    }
+
+    public static void unhookAll() {
+        for (HookHandleWrapper wrapper : ACTIVE_HANDLES) {
+            try {
+                wrapper.unhook();
+            } catch (Throwable t) {
+                Log.w("fcmfix", "Failed to unhook handle: " + t.getMessage());
+            }
+        }
     }
 
     public static Object invokeOriginalMethod(Member method, Object thisObject, Object[] args) throws Throwable {
-        ensureInit();
+        XposedInterface xposed = requireInit();
+        Object[] safeArgs = args != null ? args : new Object[0];
         if (method instanceof Method) {
             Method m = (Method) method;
-            XposedInterface.Invoker<?, Method> invoker = xposedInterface.getInvoker(m);
+            XposedInterface.Invoker<?, Method> invoker = xposed.getInvoker(m);
             invoker.setType(XposedInterface.Invoker.Type.ORIGIN);
             try {
-                return invoker.invoke(thisObject, args);
+                return invoker.invoke(thisObject, safeArgs);
             } catch (InvocationTargetException e) {
-                throw e.getCause();
+                throw e.getCause() != null ? e.getCause() : e;
             }
         }
         if (method instanceof Constructor<?>) {
             Constructor<?> c = (Constructor<?>) method;
-            XposedInterface.CtorInvoker<?> invoker = xposedInterface.getInvoker(c);
+            XposedInterface.CtorInvoker<?> invoker = xposed.getInvoker(c);
+            invoker.setType(XposedInterface.Invoker.Type.ORIGIN);
             try {
-                return invoker.newInstance(args);
+                return invoker.newInstance(safeArgs);
             } catch (InvocationTargetException e) {
-                throw e.getCause();
+                throw e.getCause() != null ? e.getCause() : e;
             }
         }
         throw new IllegalArgumentException("Unsupported member type: " + method);
     }
 
     static final class HookHandleWrapper {
-        private final Member member;
-        private final XC_MethodHook callback;
         private final XposedInterface.HookHandle handle;
+        private final AtomicBoolean unhooked = new AtomicBoolean(false);
 
-        HookHandleWrapper(Member member, XC_MethodHook callback, XposedInterface.HookHandle handle) {
-            this.member = member;
-            this.callback = callback;
+        HookHandleWrapper(XposedInterface.HookHandle handle) {
             this.handle = handle;
         }
 
         void unhook() {
-            List<XC_MethodHook> list = HOOKS.get(member);
-            if (list != null) {
-                list.remove(callback);
+            if (!unhooked.compareAndSet(false, true)) {
+                return;
             }
+            ACTIVE_HANDLES.remove(this);
             handle.unhook();
         }
     }
 
-    private static void ensureInit() {
-        if (xposedInterface == null) {
+    private static XposedInterface requireInit() {
+        XposedInterface xposed = xposedInterface;
+        if (xposed == null) {
             throw new IllegalStateException("XposedBridge not initialized");
         }
+        return xposed;
     }
 }

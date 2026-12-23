@@ -2,16 +2,23 @@ package com.kooritea.fcmfix;
 
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
+import android.content.ComponentCallbacks2;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.Looper;
 import android.util.AttributeSet;
 import android.util.Log;
+import android.util.LruCache;
 import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -33,13 +40,16 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.lang.ref.WeakReference;
 import java.text.Collator;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 import com.kooritea.fcmfix.util.FcmFixConfig;
 import com.kooritea.fcmfix.util.FcmFixConfigStore;
@@ -47,9 +57,41 @@ import com.kooritea.fcmfix.util.FreezeStateHelper;
 import com.kooritea.fcmfix.util.IceboxUtils;
 
 public class MainActivity extends AppCompatActivity implements FcmFixConfigStore.Listener {
+    private static final String TAG = "MainActivity";
+    private static final int ICON_QUERY_FLAGS =
+            PackageManager.MATCH_DISABLED_COMPONENTS | PackageManager.MATCH_UNINSTALLED_PACKAGES;
+    private static final int ICON_SIZE_DP = 50;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService listExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "fcmfix-app-list");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final ExecutorService iconExecutor = Executors.newFixedThreadPool(2, r -> {
+        Thread thread = new Thread(r, "fcmfix-icon-loader");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final LruCache<String, Bitmap> iconCache = new LruCache<String, Bitmap>(calculateIconCacheSizeBytes()) {
+        @Override
+        protected int sizeOf(@NonNull String key, @NonNull Bitmap value) {
+            return Math.max(1, value.getAllocationByteCount());
+        }
+    };
+
+    private int iconSizePx;
     private AppListAdapter appListAdapter;
     Set<String> allowList = new HashSet<>();
     JSONObject config = new JSONObject();
+
+    private static int calculateIconCacheSizeBytes() {
+        long maxMemory = Runtime.getRuntime().maxMemory();
+        long target = maxMemory / 16L;
+        long minBytes = 2L * 1024L * 1024L;
+        long maxBytes = 8L * 1024L * 1024L;
+        return (int) Math.max(minBytes, Math.min(maxBytes, target));
+    }
 
     @Override
     public void onConfigServiceStateChanged(boolean connected) {
@@ -99,23 +141,153 @@ public class MainActivity extends AppCompatActivity implements FcmFixConfigStore
         }
     }
 
-    private class AppInfo {
-        public String name;
-        public String packageName;
-        public Drawable icon;
-        public Boolean isAllow = false;
-        public Boolean includeFcm = false;
+    private static final class AppInfo {
+        final String name;
+        final String packageName;
+        boolean isAllow = false;
+        boolean includeFcm = false;
 
-        public AppInfo(PackageInfo packageInfo) {
-            this.name = packageInfo.applicationInfo.loadLabel(getPackageManager()).toString();
-            this.packageName = packageInfo.packageName;
-            this.icon = packageInfo.applicationInfo.loadIcon(getPackageManager());
+        AppInfo(String name, String packageName) {
+            this.name = name;
+            this.packageName = packageName;
         }
     }
 
-    private class AppListAdapter  extends RecyclerView.Adapter<AppListAdapter.ViewHolder> {
+    private static void sortAppList(List<AppInfo> appList) {
+        Collator localCompare = Collator.getInstance(Locale.getDefault());
+        appList.sort((a1, a2) -> {
+            if (a1.isAllow != a2.isAllow) {
+                return a1.isAllow ? -1 : 1;
+            }
+            if (!a1.isAllow && a1.includeFcm != a2.includeFcm) {
+                return a1.includeFcm ? -1 : 1;
+            }
+            return localCompare.compare(a1.name, a2.name);
+        });
+    }
+
+    private List<AppInfo> scanAppList(Set<String> allowListSet) {
+        List<AppInfo> result = new ArrayList<>();
+        PackageManager packageManager = getPackageManager();
+        List<PackageInfo> packages = packageManager.getInstalledPackages(PackageManager.GET_RECEIVERS | ICON_QUERY_FLAGS);
+        if (packages != null) {
+            for (PackageInfo packageInfo : packages) {
+                if (packageInfo == null || packageInfo.applicationInfo == null || packageInfo.receivers == null) {
+                    continue;
+                }
+                CharSequence label = packageInfo.applicationInfo.loadLabel(packageManager);
+                String name = label != null ? label.toString() : packageInfo.packageName;
+                AppInfo appInfo = new AppInfo(name, packageInfo.packageName);
+                appInfo.includeFcm = FreezeStateHelper.hasFcmReceiver(packageInfo);
+                appInfo.isAllow = allowListSet.contains(appInfo.packageName);
+                result.add(appInfo);
+            }
+        }
+        sortAppList(result);
+        return result;
+    }
+
+    @Nullable
+    private Bitmap loadScaledAppIcon(String packageName) {
+        Drawable drawable;
+        try {
+            PackageManager pm = getPackageManager();
+            ApplicationInfo info = pm.getApplicationInfo(packageName, ICON_QUERY_FLAGS);
+            drawable = info.loadIcon(pm);
+        } catch (Throwable e) {
+            Log.w(TAG, "Failed to load icon for " + packageName + ": " + e.getMessage());
+            return null;
+        }
+        if (drawable == null) {
+            return null;
+        }
+        return drawableToScaledBitmap(drawable, iconSizePx);
+    }
+
+    @Nullable
+    private static Bitmap drawableToScaledBitmap(Drawable drawable, int maxSizePx) {
+        int safeMax = maxSizePx > 0 ? maxSizePx : 128;
+        try {
+            if (drawable instanceof BitmapDrawable) {
+                Bitmap bitmap = ((BitmapDrawable) drawable).getBitmap();
+                if (bitmap != null && !bitmap.isRecycled()) {
+                    int w = bitmap.getWidth();
+                    int h = bitmap.getHeight();
+                    if (w > 0 && h > 0) {
+                        if (w <= safeMax && h <= safeMax) {
+                            return bitmap;
+                        }
+                        if (bitmap.getConfig() == Bitmap.Config.HARDWARE) {
+                            return bitmap;
+                        }
+                        float scale = Math.min((float) safeMax / w, (float) safeMax / h);
+                        int outW = Math.max(1, Math.round(w * scale));
+                        int outH = Math.max(1, Math.round(h * scale));
+                        return Bitmap.createScaledBitmap(bitmap, outW, outH, true);
+                    }
+                }
+            }
+            int intrinsicW = drawable.getIntrinsicWidth();
+            int intrinsicH = drawable.getIntrinsicHeight();
+            int targetW = safeMax;
+            int targetH = safeMax;
+            if (intrinsicW > 0 && intrinsicH > 0) {
+                float scale = Math.min((float) safeMax / intrinsicW, (float) safeMax / intrinsicH);
+                targetW = Math.max(1, Math.round(intrinsicW * scale));
+                targetH = Math.max(1, Math.round(intrinsicH * scale));
+            }
+            Bitmap output = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(output);
+            drawable.setBounds(0, 0, canvas.getWidth(), canvas.getHeight());
+            drawable.draw(canvas);
+            return output;
+        } catch (Throwable e) {
+            Log.w(TAG, "Failed to render icon bitmap: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void requestIconLoad(AppListAdapter.ViewHolder holder, String packageName) {
+        if (iconExecutor.isShutdown() || isFinishing() || isDestroyed()) {
+            return;
+        }
+        final WeakReference<AppListAdapter.ViewHolder> holderRef = new WeakReference<>(holder);
+        try {
+            iconExecutor.submit(() -> {
+                AppListAdapter.ViewHolder currentHolder = holderRef.get();
+                if (currentHolder == null || !packageName.equals(currentHolder.boundPackageName) || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                Bitmap bitmap = iconCache.get(packageName);
+                if (bitmap == null) {
+                    bitmap = loadScaledAppIcon(packageName);
+                    if (bitmap != null) {
+                        iconCache.put(packageName, bitmap);
+                    }
+                }
+                final Bitmap finalBitmap = bitmap;
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    AppListAdapter.ViewHolder target = holderRef.get();
+                    if (target != null && packageName.equals(target.boundPackageName)) {
+                        if (finalBitmap != null) {
+                            target.icon.setImageBitmap(finalBitmap);
+                        } else {
+                            target.icon.setImageResource(android.R.drawable.sym_def_app_icon);
+                        }
+                    }
+                });
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private class AppListAdapter extends RecyclerView.Adapter<AppListAdapter.ViewHolder> {
 
         private final List<AppInfo> mAppList;
+
         class ViewHolder extends RecyclerView.ViewHolder {
             View appView;
             ImageView icon;
@@ -123,6 +295,7 @@ public class MainActivity extends AppCompatActivity implements FcmFixConfigStore
             TextView packageName;
             TextView includeFcm;
             CheckBox isAllow;
+            volatile String boundPackageName;
 
             public ViewHolder(View view) {
                 super(view);
@@ -135,65 +308,10 @@ public class MainActivity extends AppCompatActivity implements FcmFixConfigStore
             }
         }
 
-        public AppListAdapter(){
-            Set<String> allowListSet = new HashSet<>(allowList);
-            allowListSet.containsAll(allowList);
-            List<AppInfo> _allowList = new ArrayList<>();
-            List<AppInfo> _notAllowList = new ArrayList<>();
-            List<AppInfo> _notFoundFcm = new ArrayList<>();
-            PackageManager packageManager = getPackageManager();
-            for(PackageInfo packageInfo : packageManager.getInstalledPackages(PackageManager.GET_RECEIVERS | PackageManager.MATCH_DISABLED_COMPONENTS | PackageManager.MATCH_UNINSTALLED_PACKAGES)) {
-                boolean flag = false;
-                AppInfo appInfo = new AppInfo(packageInfo);
-                if (packageInfo.receivers != null) {
-                    if (FreezeStateHelper.hasFcmReceiver(packageInfo)) {
-                        flag = true;
-                        appInfo.includeFcm = true;
-                    }
-                } else {
-                    continue;
-                }
-                if(allowListSet.contains(appInfo.packageName)){
-                    appInfo.isAllow = true;
-                    _allowList.add(appInfo);
-                }else{
-                    if(flag){
-                        _notAllowList.add(appInfo);
-                    }else{
-                        _notFoundFcm.add(appInfo);
-                    }
-                }
-            }
-            class SortName implements Comparator<AppInfo> {
-                final Collator localCompare = Collator.getInstance(Locale.getDefault());
-                @Override
-                public int compare(AppInfo a1, AppInfo a2) {
-                    if(localCompare.compare(a1.name,a2.name)>0){
-                        return 1;
-                    }else if (localCompare.compare(a1.name, a2.name) < 0) {
-                        return -1;
-                    }
-                    return 0;
-                }
-            }
-            final SortName sortName = new SortName();
-            _allowList.sort(sortName);
-            _notAllowList.sort(sortName);
-            _notFoundFcm.sort(sortName);
-            _allowList.addAll(_notAllowList);
-            _allowList.addAll(_notFoundFcm);
-            this.mAppList = _allowList;
-            if(_allowList.size() == 0 || _allowList.isEmpty() ||(_allowList.size() == 1 && "com.kooritea.fcmfix".equals(_allowList.get(0).packageName))){
-                new AlertDialog.Builder(MainActivity.this)
-                        .setTitle("请在系统设置中授予读取应用列表权限")
-                        .setMessage("或直接编辑" + getApplicationContext().getFilesDir().getAbsolutePath() + "/config.json(需重启生效)")
-                        .setPositiveButton("确定", (dialog, which) -> {})
-                        .show();
-            }
+        public AppListAdapter(List<AppInfo> appList) {
+            this.mAppList = appList;
         }
 
-
-        @SuppressLint("NotifyDataSetChanged")
         @NonNull
         @Override
         public AppListAdapter.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
@@ -212,7 +330,7 @@ public class MainActivity extends AppCompatActivity implements FcmFixConfigStore
                         : deleteAppInAllowList(appInfo.packageName);
                 if (saved) {
                     appInfo.isAllow = targetAllow;
-                    appListAdapter.notifyDataSetChanged();
+                    notifyItemChanged(position);
                 }
             });
             return holder;
@@ -220,20 +338,43 @@ public class MainActivity extends AppCompatActivity implements FcmFixConfigStore
 
         @SuppressLint("NotifyDataSetChanged")
         public void syncAllowFlags(Set<String> latestAllowList) {
+            boolean changed = false;
             for (AppInfo appInfo : mAppList) {
-                appInfo.isAllow = latestAllowList.contains(appInfo.packageName);
+                boolean allowed = latestAllowList.contains(appInfo.packageName);
+                if (appInfo.isAllow != allowed) {
+                    appInfo.isAllow = allowed;
+                    changed = true;
+                }
             }
-            notifyDataSetChanged();
+            if (changed) {
+                sortAppList(mAppList);
+                notifyDataSetChanged();
+            }
         }
 
         @Override
         public void onBindViewHolder(@NonNull AppListAdapter.ViewHolder holder, int position) {
             AppInfo appInfo = mAppList.get(position);
-            holder.icon.setImageDrawable(appInfo.icon);
+            String pkg = appInfo.packageName;
+            holder.boundPackageName = pkg;
+            Bitmap cached = iconCache.get(pkg);
+            if (cached != null) {
+                holder.icon.setImageBitmap(cached);
+            } else {
+                holder.icon.setImageDrawable(null);
+                requestIconLoad(holder, pkg);
+            }
             holder.name.setText(appInfo.name);
-            holder.packageName.setText(appInfo.packageName);
+            holder.packageName.setText(pkg);
             holder.includeFcm.setVisibility(appInfo.includeFcm ? View.VISIBLE : View.GONE);
             holder.isAllow.setChecked(appInfo.isAllow);
+        }
+
+        @Override
+        public void onViewRecycled(@NonNull AppListAdapter.ViewHolder holder) {
+            holder.boundPackageName = null;
+            holder.icon.setImageDrawable(null);
+            super.onViewRecycled(holder);
         }
 
         @Override
@@ -247,6 +388,7 @@ public class MainActivity extends AppCompatActivity implements FcmFixConfigStore
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        iconSizePx = Math.max(1, Math.round(ICON_SIZE_DP * getResources().getDisplayMetrics().density));
         RecyclerView recyclerView = findViewById(R.id.recycler_view);
         recyclerView.setLayoutManager(new LinearLayoutManager(this));
 
@@ -259,12 +401,37 @@ public class MainActivity extends AppCompatActivity implements FcmFixConfigStore
         } catch (Throwable ignored) {
         }
 
-        new Handler().postDelayed(() -> {
-            appListAdapter = new AppListAdapter();
-            recyclerView.setAdapter(appListAdapter);
-            findViewById(R.id.progress_bar).setVisibility(View.GONE);
-            recyclerView.setVisibility(View.VISIBLE);
-        }, 1000);
+        final Set<String> allowSnapshot = new HashSet<>(this.allowList);
+        try {
+            listExecutor.submit(() -> {
+                List<AppInfo> scanned;
+                try {
+                    scanned = scanAppList(allowSnapshot);
+                } catch (Throwable e) {
+                    Log.e(TAG, "scanAppList failed", e);
+                    scanned = new ArrayList<>();
+                }
+                final List<AppInfo> finalScanned = scanned;
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    appListAdapter = new AppListAdapter(finalScanned);
+                    appListAdapter.syncAllowFlags(this.allowList);
+                    recyclerView.setAdapter(appListAdapter);
+                    findViewById(R.id.progress_bar).setVisibility(View.GONE);
+                    recyclerView.setVisibility(View.VISIBLE);
+                    if (finalScanned.isEmpty() || (finalScanned.size() == 1 && "com.kooritea.fcmfix".equals(finalScanned.get(0).packageName))) {
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("请在系统设置中授予读取应用列表权限")
+                                .setMessage("或直接编辑" + getApplicationContext().getFilesDir().getAbsolutePath() + "/config.json(需重启生效)")
+                                .setPositiveButton("确定", (dialog, which) -> {})
+                                .show();
+                    }
+                });
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
     }
 
     @Override
@@ -278,8 +445,22 @@ public class MainActivity extends AppCompatActivity implements FcmFixConfigStore
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            iconCache.evictAll();
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            iconCache.trimToSize(iconCache.maxSize() / 2);
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         FcmFixConfigStore.removeListener(this);
+        mainHandler.removeCallbacksAndMessages(null);
+        listExecutor.shutdownNow();
+        iconExecutor.shutdownNow();
+        iconCache.evictAll();
         super.onDestroy();
     }
 
